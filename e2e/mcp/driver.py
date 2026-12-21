@@ -393,12 +393,12 @@ def poll(fn, timeout, every=2):
     return last
 
 
-def approve_connect(mcp, gui, peer, tag):
+def approve_connect(mcp, gui, peer, tag, ask=None):
     """connect, answering the approval dialog in the RustDesk window as the user would."""
     for attempt, keys in enumerate([["tab", "tab", "return"], ["tab", "return"],
                                     ["tab", "tab", "tab", "return"]]):
         base = desktop_shot(f"{tag}-before-{attempt}")
-        rid = mcp.send("tools/call", {"name": "connect", "arguments": {"peer_id": peer}})
+        rid = mcp.send("tools/call", {"name": "connect", "arguments": {"peer_id": ask or peer}})
         found = None
         for _ in range(10):
             time.sleep(1.5)
@@ -466,9 +466,19 @@ def scenario(args, ip, key, peer, pwhash):
     step("list_sessions is empty before connect", ok and v == {"sessions": []}, json.dumps(v)[:200])
     ipc_checks(mcp.p.pid)
 
-    session = approve_connect(mcp, gui, peer, "1")
+    t = time.time()
+    ok, v, _ = mcp.tool("connect", {"peer_id": "12}34"}, 30)
+    step("connect refuses a brace in the ID without asking",
+         not ok and "plain RustDesk ID" in str(v) and time.time() - t < 10, f"{time.time() - t:.1f}s: {v}")
+    ok, v, _ = mcp.tool("connect", {"peer_id": " \t\n"}, 30)
+    step("connect refuses an ID of only whitespace", not ok and "peer_id" in str(v), str(v)[:200])
+    ok, v, _ = mcp.tool("list_sessions", {})
+    step("no session after the refused IDs", ok and v == {"sessions": []}, json.dumps(v)[:200])
+    # Whitespace inside the ID, as pasted from elsewhere, is dropped.
+    session = approve_connect(mcp, gui, peer, "1", ask=f" {peer[:3]}\t{peer[3:]}\n")
     if not session:
         return mcp, gui
+    step("the session is for the ID without whitespace", session.get("peer_id") == peer, "")
     sid = session["session_id"]
 
     def ready():
