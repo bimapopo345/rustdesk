@@ -1,0 +1,142 @@
+# Throwaway: drives the mcp-p0 builds with a plain MCP stdio client against a peer elsewhere.
+# e2e/mcp/RUN holds the build run id. Each job takes the peer's address and saved-password hash
+# through an RSA handoff, and uploads its results encrypted.
+name: e2e MCP stdio run
+
+on:
+  push:
+    branches: [e2e/mcp-stdio]
+    paths: [e2e/mcp/RUN]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows, runner: windows-2022, artifact: rustdesk-windows-x86_64 }
+          - { os: linux, runner: ubuntu-24.04, artifact: rustdesk-linux-x86_64 }
+          - { os: macos, runner: macos-latest, artifact: rustdesk-macos-aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: e2e/mcp
+
+      - name: Build run
+        run: |
+          echo "BUILD_RUN=$(head -1 e2e/mcp/RUN | tr -d '\r\n ')" >> "$GITHUB_ENV"
+          echo "W=$RUNNER_TEMP/mcp" >> "$GITHUB_ENV"
+          git log -1 --format='%H %s'
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/mcp/dl
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+
+      - name: Unpack (Windows)
+        if: matrix.os == 'windows'
+        run: |
+          echo "APP=$W/dl/rustdesk.exe" >> "$GITHUB_ENV"
+          sha256sum "$W/dl/librustdesk.dll"
+
+      - name: Unpack (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb openbox xdotool imagemagick libegl1 libgl1-mesa-dri dbus-x11 \
+            libgtk-3-dev libxdo-dev libpulse-dev libasound2-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev libva-dev libvdpau-dev libxcb-randr0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxfixes-dev libvpx-dev libyuv-dev libopus-dev \
+            libaom-dev libpam0g-dev libdbus-1-dev libssl-dev libunwind-dev
+          tar -C "$W" -xzf "$W/dl/rustdesk-linux-bundle.tgz"
+          sha256sum "$W/bundle/lib/librustdesk.so"
+          sed "s/@UID@/$(id -u)/; s/@USER@/$(id -un)/" e2e/mcp/server/fake-loginctl | sudo tee /usr/bin/loginctl > /dev/null
+          sudo chmod 755 /usr/bin/loginctl
+          echo "APP=$W/bundle/rustdesk" >> "$GITHUB_ENV"
+
+      - name: Unpack (macOS)
+        if: matrix.os == 'macos'
+        run: |
+          ditto -x -k "$W/dl/RustDesk.app.zip" "$W"
+          xattr -cr "$W/RustDesk.app" || true
+          shasum -a 256 "$W/RustDesk.app/Contents/MacOS/RustDesk"
+          sw_vers
+          echo "APP=$W/RustDesk.app" >> "$GITHUB_ENV"
+
+      - name: Key for the peer secret
+        run: |
+          mkdir -p "$RUNNER_TEMP/k" pub
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$RUNNER_TEMP/k/key.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/k/key.pem" -pubout -out pub/pub.pem
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-${{ matrix.os }}
+          path: pub/pub.pem
+
+      - name: Wait for the peer secret
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          f="e2e/mcp/secret-$GITHUB_RUN_ID-${{ matrix.os }}.b64"
+          for i in $(seq 240); do
+            gh api "repos/$GITHUB_REPOSITORY/contents/$f?ref=$GITHUB_REF_NAME" -H "Accept: application/vnd.github.raw" > s.b64 2>/dev/null && test -s s.b64 && break
+            sleep 10
+          done
+          test -s s.b64
+          tr -d '\r' < s.b64 | openssl base64 -d -A | openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/k/key.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 > "$RUNNER_TEMP/k/secret"
+          for n in 1 2 3 4; do echo "::add-mask::$(sed -n ${n}p "$RUNNER_TEMP/k/secret" | tr -d '\r')"; done
+          test "$(wc -l < "$RUNNER_TEMP/k/secret")" -eq 4
+
+      - name: Run the scenario (Windows)
+        if: matrix.os == 'windows'
+        run: python e2e/mcp/driver.py --app "$APP" --secret "$RUNNER_TEMP/k/secret" --out "$W/out"
+
+      - name: Run the scenario (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp > /dev/null 2>&1 &
+          sleep 1
+          DISPLAY=:99 openbox > /dev/null 2>&1 &
+          sleep 1
+          DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session -- python3 e2e/mcp/driver.py --app "$APP" --secret "$RUNNER_TEMP/k/secret" --out "$W/out"
+
+      - name: Run the scenario (macOS)
+        if: matrix.os == 'macos'
+        run: python3 e2e/mcp/driver.py --app "$APP" --secret "$RUNNER_TEMP/k/secret" --out "$W/out"
+
+      - name: Collect and encrypt the results
+        if: always()
+        run: |
+          mkdir -p "$W/out/logs" res
+          case "${{ matrix.os }}" in
+            windows) cp -r "$(cygpath "$APPDATA")/RustDesk/log" "$W/out/logs/" 2>/dev/null || true ;;
+            linux) cp -r "$HOME/.local/share/logs/RustDesk" "$W/out/logs/" 2>/dev/null || true ;;
+            macos) cp -r "$HOME/Library/Logs/RustDesk" "$W/out/logs/" 2>/dev/null || true ;;
+          esac
+          tar -C "$W" -czf res/out.tgz out
+          key=$(openssl rand -hex 32); iv=$(openssl rand -hex 16)
+          openssl enc -aes-256-cbc -K "$key" -iv "$iv" -in res/out.tgz -out res/out.tgz.enc
+          printf '%s\n%s\n' "$key" "$iv" | openssl pkeyutl -encrypt -pubin -inkey e2e/mcp/results.pub.pem \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 | openssl base64 -A > res/key.b64
+          rm -f res/out.tgz
+          ls -la res
+
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: results-${{ matrix.os }}
+          path: res
+          retention-days: 3
