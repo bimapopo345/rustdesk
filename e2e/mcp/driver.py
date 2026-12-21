@@ -208,6 +208,89 @@ def desktop_shot(name):
         run(["screencapture", "-x", path])
     else:
         run(["import", "-window", "root", path])
+    return path
+
+
+def find_ok(path, base):
+    """The approval dialog's OK button: blue text on white, with Cancel on its left, where the
+    screen changed since `base` was taken. Returns screenshot pixels or None."""
+    from PIL import Image
+    try:
+        im, bm = Image.open(path).convert("RGB"), Image.open(base).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+    if im.size != bm.size:
+        return None
+    w, h = im.size
+    px, bx = im.load(), bm.load()
+    hits = []
+    for y in range(8, h):
+        for x in range(w):
+            r, g, b = px[x, y]
+            if b > 180 and r < 120 and 90 < g < 210 and b - r > 90 and min(px[x, y - 8]) > 235:
+                if sum(abs(c - d) for c, d in zip(px[x, y], bx[x, y])) > 60:
+                    hits.append((x, y))
+
+    def clean(x, y):
+        # Only the dialog's white and the button's blue around it: no other text.
+        for yy in range(max(0, y - 14), min(h, y + 15), 2):
+            for xx in range(max(0, x - 28), min(w, x + 29), 2):
+                r, g, b = px[xx, yy]
+                if max(r, g, b) < 200 and b - r < 40:
+                    return False
+        return True
+
+    hits = [p for p in hits if clean(*p)]
+    if not hits:
+        return None
+    maxx = max(x for x, _ in hits)
+    cl = [(x, y) for x, y in hits if x > maxx - 30]
+    cx, cy = sum(x for x, _ in cl) // len(cl), sum(y for _, y in cl) // len(cl)
+    if not any(abs(y - cy) < 6 and 40 < cx - x < 160 for x, y in hits):
+        return None
+    return cx, cy, w
+
+
+def click(x, y, shot_width):
+    """Left click at screenshot pixel (x, y)."""
+    if LINUX:
+        run(["xdotool", "mousemove", str(x), str(y), "click", "1"])
+        return "xdotool"
+    import ctypes
+    if WIN:
+        u = ctypes.windll.user32
+        u.SetCursorPos(x, y)
+        time.sleep(0.2)
+        u.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(0.05)
+        u.mouse_event(0x0004, 0, 0, 0, 0)
+        return "mouse_event"
+    q = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+
+    class P(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    class S(ctypes.Structure):
+        _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+    class R(ctypes.Structure):
+        _fields_ = [("o", P), ("s", S)]
+
+    q.CGMainDisplayID.restype = ctypes.c_uint32
+    q.CGDisplayBounds.restype = R
+    q.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+    scale = shot_width / q.CGDisplayBounds(q.CGMainDisplayID()).s.w
+    q.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    q.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, P, ctypes.c_uint32]
+    q.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    q.CFRelease.argtypes = [ctypes.c_void_p]
+    at = P(x / scale, y / scale)
+    for kind in (5, 1, 2):  # moved, left down, left up
+        ev = q.CGEventCreateMouseEvent(None, kind, at, 0)
+        q.CGEventPost(0, ev)
+        q.CFRelease(ev)
+        time.sleep(0.1)
+    return f"CGEvent scale {scale}"
 
 
 def press(keys, gui):
@@ -311,18 +394,25 @@ def poll(fn, timeout, every=2):
 
 
 def approve_connect(mcp, gui, peer, tag):
-    """connect, answering the approval dialog in the RustDesk window with the keyboard."""
-    session = None
-    for attempt, keys in enumerate([["tab", "tab", "return"], ["tab", "tab", "space"],
-                                    ["shift+tab", "return"]]):
+    """connect, answering the approval dialog in the RustDesk window as the user would."""
+    for attempt, keys in enumerate([["tab", "tab", "return"], ["tab", "return"],
+                                    ["tab", "tab", "tab", "return"]]):
+        base = desktop_shot(f"{tag}-before-{attempt}")
         rid = mcp.send("tools/call", {"name": "connect", "arguments": {"peer_id": peer}})
-        time.sleep(5)
-        desktop_shot(f"{tag}-approval-{attempt}")
-        how = press(keys, gui)
+        found = None
+        for _ in range(10):
+            time.sleep(1.5)
+            found = find_ok(desktop_shot(f"{tag}-approval-{attempt}"), base)
+            if found:
+                break
+        if found:
+            how = f"clicked OK at {found[:2]} ({click(*found)})"
+        else:
+            how = f"no OK button found, keys {keys} ({press(keys, gui)})"
         time.sleep(1)
-        desktop_shot(f"{tag}-after-keys-{attempt}")
+        desktop_shot(f"{tag}-after-{attempt}")
         r = mcp.wait(rid, 60)
-        log(f"connect attempt {attempt} keys {keys} ({how}): {json.dumps(r)[:300]}")
+        log(f"connect attempt {attempt}: {how}: {json.dumps(r)[:300]}")
         for _ in range(8):
             res = (r or {}).get("result", {})
             value = res.get("structuredContent") or {}
@@ -333,11 +423,11 @@ def approve_connect(mcp, gui, peer, tag):
             break
         res = (r or {}).get("result", {})
         if res and not res.get("isError") and (res.get("structuredContent") or {}).get("session_id"):
-            session = res["structuredContent"]
-            step(f"user approval through the GUI dialog ({tag})", True, f"keys {keys}")
-            break
+            step(f"user approval through the GUI dialog ({tag})", True, how)
+            return res["structuredContent"]
         step(f"approval attempt {attempt}", False, json.dumps(r)[:300])
-    return session
+    step(f"user approval through the GUI dialog ({tag})", False, "no session after 3 attempts")
+    return None
 
 
 def scenario(args, ip, key, peer, pwhash):
