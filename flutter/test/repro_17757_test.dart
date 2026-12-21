@@ -1,6 +1,6 @@
-// Throwaway reproduction for #17757 review findings. Runs the Flutter file
-// transfer controller with the official 1.5.5 native library against an
-// official 1.5.5 peer on the same runner.
+// Throwaway e2e for #17757. Runs the Flutter file transfer controller with a
+// given native library (TRANSFER_LIB: official 1.5.5 or the PR build) against a
+// peer on the same runner (official 1.5.5 or the PR build).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show DynamicLibrary;
@@ -150,6 +150,27 @@ void main() {
       return (jobs.jobTable.sublist(before), err);
     }
 
+    Future<(List<JobProgress>, Object?)> upload(
+        String parent, List<String> names, String dest) async {
+      expect(await to.openDirectory(parent), isTrue);
+      expect(await from.openDirectory(dest), isTrue);
+      final before = jobs.jobTable.length;
+      for (final n in names) {
+        to.selectedItems
+            .add(to.directory.value.entries.singleWhere((f) => f.name == n));
+      }
+      Object? err;
+      try {
+        await to.sendFiles(to.selectedItems, from.directoryData());
+      } catch (e) {
+        err = e;
+      }
+      to.selectedItems.clear();
+      return (jobs.jobTable.sublist(before), err);
+    }
+
+    String flat(String s) => s.replaceAll('\r', '').replaceAll('\n', ' / ');
+
     Future<int?> scan(String path, bool hidden) async {
       final c = Completer<void>();
       onEmptyDirs = (p) {
@@ -170,9 +191,8 @@ void main() {
 
     try {
       await connected.future.timeout(const Duration(seconds: 30));
-      expect(session.ffiModel.pi.version, startsWith('1.5.5'));
       print('Connected to ${session.ffiModel.pi.platform} '
-          '${session.ffiModel.pi.version}');
+          '${session.ffiModel.pi.version} with ${env['TRANSFER_LIB']}');
 
       if (scenarios.contains('timeout')) {
         final a = j([root, 'a']);
@@ -209,7 +229,8 @@ void main() {
         if (ok) {
           result('$name state=${job.state.name} after=${sw.elapsed.inSeconds}s '
               'files=${countFiles(j([dest, 'proj']))}/20 '
-              'errors=${jobErrors.join("|")}');
+              'job.err=${flat(job.err)} '
+              'errors=${flat(jobErrors.join("|"))}');
           return;
         }
         // The job is stuck: check whether the rest of the session still answers.
@@ -236,6 +257,31 @@ void main() {
             'errors=${jobErrors.join("|")}');
       }
 
+      Future<void> uploadSpecial(String name, String dir) async {
+        final parent = j([root, dir]);
+        final dest = j([root, 'updest-$build-$name']);
+        Directory(dest).createSync(recursive: true);
+        jobErrors.clear();
+        final sw = Stopwatch()..start();
+        final (newJobs, err) = await upload(parent, ['proj'], dest);
+        final job = newJobs.single;
+        final ok = await waitUntil(() => finished(job), const Duration(seconds: 30));
+        result('$name finished=$ok state=${job.state.name} '
+            'after=${sw.elapsed.inSeconds}s sendFiles-error=${err ?? "none"} '
+            'files-at-peer=${countFiles(j([dest, 'proj']))}/20 '
+            'job.err=${flat(job.err)} '
+            'errors=${flat(jobErrors.join("|"))}');
+      }
+
+      if (scenarios.contains('unreadable')) {
+        await special('hidden-unreadable', 'e', '');
+      }
+      if (scenarios.contains('upload-unreadable')) {
+        await uploadSpecial('upload-unreadable', 'u');
+      }
+      if (scenarios.contains('upload-locked')) {
+        await uploadSpecial('upload-locked', 'u');
+      }
       if (scenarios.contains('socket')) {
         await special('hidden-socket', 'c', '');
       }

@@ -1,68 +1,50 @@
-# Throwaway: reproduce #17757 review findings against official 1.5.5 peers.
-name: Repro 17757 special files and empty-dir timeout
+# Throwaway: #17757 round-2 e2e (skip files that cannot be opened, special files, empty-dir
+# timeout) with the PR build against official 1.5.5, both roles.
+name: Repro 17757 round 2
 on:
   push:
     branches: [test/17757-repro]
 permissions:
   contents: read
   actions: read
+env:
+  RUN_WIN: "true"
+  RUN_LINUX: "false"
+  PR_SHA: fac3167f07d1daf479d0411c3ef143315e4599b8
+  # Full Flutter CI of master e71a2b0b3, the PR's base; the PR does not touch src/flutter_ffi.rs.
+  BRIDGE_RUN: "50749322568"
+  # Full Flutter CI of the PR head, for its deb.
+  PR_FLUTTER_RUN: "0"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
 jobs:
-  linux:
-    if: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      CI: "true"
-      FLUTTER_SUPPRESS_ANALYTICS: "true"
-      REPRO_LEAVES: "400000"
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          fetch-depth: 20
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          github-token: ${{ github.token }}
-          run-id: 50749322568
-          name: bridge-artifact
-          path: ./
-      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
-        with:
-          flutter-version: '3.24.5'
-          channel: stable
-          cache: false
-      - name: Resolve the locked dependencies
-        working-directory: flutter
-        run: flutter pub get --enforce-lockfile
-      - name: Prepare the official Linux peer
-        run: |
-          sudo apt-get -qq update
-          sudo apt-get -qq install --no-install-recommends xvfb xauth dbus-x11 xterm libgtk-3-0t64 libxcb-randr0 libxdo3 libxfixes3 libxcb-shape0 libxcb-xfixes0 libasound2t64 libva2 libva-drm2 libva-x11-2 libgstreamer-plugins-base1.0-0 gstreamer1.0-pipewire libayatana-appindicator3-1 libegl1 libgles2 libpulse0
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb -o peer.deb
-          echo '351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f  peer.deb' | sha256sum --check
-          dpkg-deb -x peer.deb peer
-      - name: Run master and PR controllers against 1.5.5
-        working-directory: flutter
-        run: xvfb-run -a dbus-run-session -- bash ../repro-17757.sh
-  windows:
+  build-win:
     runs-on: windows-2022
-    timeout-minutes: 40
-    env:
-      CI: "true"
-      FLUTTER_SUPPRESS_ANALYTICS: "true"
+    timeout-minutes: 120
     steps:
+      - name: Skip unless Windows is on
+        id: on
+        shell: bash
+        run: echo "run=$RUN_WIN" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        if: steps.on.outputs.run == 'true'
         with:
-          fetch-depth: 20
+          ref: ${{ env.PR_SHA }}
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+          submodules: recursive
+      - name: Restore bridge files
+        if: steps.on.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: gh run download "$BRIDGE_RUN" -R "$GITHUB_REPOSITORY" -n bridge-artifact -D .
+      - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+        if: steps.on.outputs.run == 'true'
         with:
-          github-token: ${{ github.token }}
-          run-id: 50749322568
-          name: bridge-artifact
-          path: ./
+          version: ${{ env.LLVM_VERSION }}
       - name: Ensure unzip is available for Flutter
+        if: steps.on.outputs.run == 'true'
         shell: bash
         run: |
           if ! command -v unzip >/dev/null; then
@@ -70,20 +52,174 @@ jobs:
             echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
           fi
       - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        if: steps.on.outputs.run == 'true'
         with:
-          flutter-version: '3.24.5'
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+      - name: Replace engine with rustdesk custom flutter engine
+        if: steps.on.outputs.run == 'true'
+        run: |
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+      - name: Patch flutter
+        if: steps.on.outputs.run == 'true'
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+      - name: Get Flutter packages
+        if: steps.on.outputs.run == 'true'
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        if: steps.on.outputs.run == 'true'
+        with:
+          toolchain: "1.75"
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        if: steps.on.outputs.run == 'true'
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+      - name: Restore vcpkg binary cache
+        if: steps.on.outputs.run == 'true'
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: x86_64-pc-windows-msvc
+      - name: Install vcpkg dependencies
+        if: steps.on.outputs.run == 'true'
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+      - name: Build rustdesk (release features as in flutter-build.yml)
+        if: steps.on.outputs.run == 'true'
+        run: |
+          git log -1 --format='%H %s'
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./Release
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: steps.on.outputs.run == 'true'
+        with:
+          name: flutter-x64-pr
+          path: Release
+          retention-days: 2
+  windows:
+    needs: build-win
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CI: "true"
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+    steps:
+      - name: Skip unless Windows is on
+        id: on
+        shell: bash
+        run: echo "run=$RUN_WIN" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        if: steps.on.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: steps.on.outputs.run == 'true'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BRIDGE_RUN }}
+          name: bridge-artifact
+          path: ./
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: steps.on.outputs.run == 'true'
+        with:
+          name: flutter-x64-pr
+          path: ${{ runner.temp }}/prbuild
+      - name: Ensure unzip is available for Flutter
+        if: steps.on.outputs.run == 'true'
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --yes --no-progress
+            echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+          fi
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        if: steps.on.outputs.run == 'true'
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: false
       - name: Resolve the locked dependencies
+        if: steps.on.outputs.run == 'true'
         working-directory: flutter
         run: flutter pub get --enforce-lockfile
       - name: Download the official Windows release
+        if: steps.on.outputs.run == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\pkg" | Out-Null
           Invoke-WebRequest -Uri https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.exe -OutFile "$env:RUNNER_TEMP\pkg\rustdesk.exe"
           if ((Get-FileHash "$env:RUNNER_TEMP\pkg\rustdesk.exe" -Algorithm SHA256).Hash -ne '24102101febd3cecd44a31b015c36221bb21bd5369a580435252b43353888cd9') { throw 'SHA-256 mismatch' }
-      - name: Run master and PR controllers against 1.5.5
+      - name: Run the PR controller against 1.5.5 and PR hosts
+        if: steps.on.outputs.run == 'true'
         working-directory: flutter
         shell: pwsh
         run: ..\repro-17757.ps1
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CI: "true"
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+      REPRO_LEAVES: "400000"
+    steps:
+      - name: Skip unless Linux is on
+        id: on
+        run: echo "run=$RUN_LINUX" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        if: steps.on.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: steps.on.outputs.run == 'true'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BRIDGE_RUN }}
+          name: bridge-artifact
+          path: ./
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: steps.on.outputs.run == 'true'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PR_FLUTTER_RUN }}
+          name: rustdesk-1.5.5-x86_64.deb
+          path: ${{ runner.temp }}/prdeb
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        if: steps.on.outputs.run == 'true'
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: false
+      - name: Resolve the locked dependencies
+        if: steps.on.outputs.run == 'true'
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+      - name: Prepare the official and PR Linux peers
+        if: steps.on.outputs.run == 'true'
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends xvfb xauth dbus-x11 xterm libgtk-3-0t64 libxcb-randr0 libxdo3 libxfixes3 libxcb-shape0 libxcb-xfixes0 libasound2t64 libva2 libva-drm2 libva-x11-2 libgstreamer-plugins-base1.0-0 gstreamer1.0-pipewire libayatana-appindicator3-1 libegl1 libgles2 libpulse0
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb -o peer155.deb
+          echo '351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f  peer155.deb' | sha256sum --check
+          dpkg-deb -x peer155.deb peer155
+          dpkg-deb -x prdeb/*.deb peerpr
+      - name: Run the PR controller against 1.5.5 and PR hosts
+        if: steps.on.outputs.run == 'true'
+        working-directory: flutter
+        run: xvfb-run -a dbus-run-session -- bash ../repro-17757.sh
