@@ -1,12 +1,14 @@
 # Throwaway: drives the mcp-p0 builds with a plain MCP stdio client against a peer elsewhere.
-# e2e/mcp/RUN holds the build run id. Each job takes the peer's address and saved-password hash
-# through an RSA handoff, and uploads its results encrypted.
+# Called once per OS; e2e/mcp/RUN-<os> holds the build run id. Each job takes the peer's address
+# and saved-password hash through an RSA handoff, and uploads its results encrypted.
 name: e2e MCP stdio run
 
 on:
-  push:
-    branches: [e2e/mcp-stdio]
-    paths: [e2e/mcp/RUN]
+  workflow_call:
+    inputs:
+      os: { type: string, required: true }
+      runner: { type: string, required: true }
+      artifact: { type: string, required: true }
 
 permissions:
   contents: read
@@ -14,14 +16,7 @@ permissions:
 
 jobs:
   run:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows, runner: windows-2022, artifact: rustdesk-windows-x86_64 }
-          - { os: linux, runner: ubuntu-24.04, artifact: rustdesk-linux-x86_64 }
-          - { os: macos, runner: macos-latest, artifact: rustdesk-macos-aarch64 }
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 75
     defaults:
       run:
@@ -34,25 +29,25 @@ jobs:
 
       - name: Build run
         run: |
-          echo "BUILD_RUN=$(head -1 e2e/mcp/RUN | tr -d '\r\n ')" >> "$GITHUB_ENV"
+          echo "BUILD_RUN=$(head -1 e2e/mcp/RUN-${{ inputs.os }} | tr -d '\r\n ')" >> "$GITHUB_ENV"
           echo "W=$RUNNER_TEMP/mcp" >> "$GITHUB_ENV"
           git log -1 --format='%H %s'
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.artifact }}
+          name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/mcp/dl
           run-id: ${{ env.BUILD_RUN }}
           github-token: ${{ github.token }}
 
       - name: Unpack (Windows)
-        if: matrix.os == 'windows'
+        if: inputs.os == 'windows'
         run: |
           echo "APP=$W/dl/rustdesk.exe" >> "$GITHUB_ENV"
           sha256sum "$W/dl/librustdesk.dll"
 
       - name: Unpack (Linux)
-        if: matrix.os == 'linux'
+        if: inputs.os == 'linux'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q xvfb openbox xdotool imagemagick libegl1 libgl1-mesa-dri dbus-x11 \
@@ -67,7 +62,7 @@ jobs:
           echo "APP=$W/bundle/rustdesk" >> "$GITHUB_ENV"
 
       - name: Unpack (macOS)
-        if: matrix.os == 'macos'
+        if: inputs.os == 'macos'
         run: |
           ditto -x -k "$W/dl/RustDesk.app.zip" "$W"
           xattr -cr "$W/RustDesk.app" || true
@@ -83,14 +78,14 @@ jobs:
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pubkey-${{ matrix.os }}
+          name: pubkey-${{ inputs.os }}
           path: pub/pub.pem
 
       - name: Wait for the peer secret
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          f="e2e/mcp/secret-$GITHUB_RUN_ID-${{ matrix.os }}.b64"
+          f="e2e/mcp/secret-$GITHUB_RUN_ID-${{ inputs.os }}.b64"
           for i in $(seq 240); do
             gh api "repos/$GITHUB_REPOSITORY/contents/$f?ref=$GITHUB_REF_NAME" -H "Accept: application/vnd.github.raw" > s.b64 2>/dev/null && test -s s.b64 && break
             sleep 10
@@ -101,11 +96,11 @@ jobs:
           test "$(wc -l < "$RUNNER_TEMP/k/secret")" -eq 4
 
       - name: Run the scenario (Windows)
-        if: matrix.os == 'windows'
+        if: inputs.os == 'windows'
         run: python e2e/mcp/driver.py --app "$APP" --secret "$RUNNER_TEMP/k/secret" --out "$W/out"
 
       - name: Run the scenario (Linux)
-        if: matrix.os == 'linux'
+        if: inputs.os == 'linux'
         run: |
           Xvfb :99 -screen 0 1280x800x24 -nolisten tcp > /dev/null 2>&1 &
           sleep 1
@@ -114,14 +109,14 @@ jobs:
           DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session -- python3 e2e/mcp/driver.py --app "$APP" --secret "$RUNNER_TEMP/k/secret" --out "$W/out"
 
       - name: Run the scenario (macOS)
-        if: matrix.os == 'macos'
+        if: inputs.os == 'macos'
         run: python3 e2e/mcp/driver.py --app "$APP" --secret "$RUNNER_TEMP/k/secret" --out "$W/out"
 
       - name: Collect and encrypt the results
         if: always()
         run: |
           mkdir -p "$W/out/logs" res
-          case "${{ matrix.os }}" in
+          case "${{ inputs.os }}" in
             windows) cp -r "$(cygpath "$APPDATA")/RustDesk/log" "$W/out/logs/" 2>/dev/null || true ;;
             linux) cp -r "$HOME/.local/share/logs/RustDesk" "$W/out/logs/" 2>/dev/null || true ;;
             macos) cp -r "$HOME/Library/Logs/RustDesk" "$W/out/logs/" 2>/dev/null || true ;;
@@ -137,6 +132,6 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: results-${{ matrix.os }}
+          name: results-${{ inputs.os }}
           path: res
           retention-days: 3

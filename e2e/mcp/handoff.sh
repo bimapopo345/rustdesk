@@ -1,13 +1,13 @@
 #!/bin/bash
-# Local side of the secret handoff: handoff.sh <run id>
+# Local side of the secret handoff: handoff.sh <run id> <os>...
 # For each OS job, waits for its pubkey artifact, encrypts the peer secret (env.sh secret on the
 # peer host) to it and commits it as e2e/mcp/secret-<run>-<os>.b64 through the contents API.
 set -euo pipefail
-RUN=$1; R=rustdesk/rustdesk; B=e2e/mcp-stdio
+RUN=$1; shift; R=rustdesk/rustdesk; B=e2e/mcp-stdio
 K=${KEYDIR:?set KEYDIR}/handoff-$RUN; mkdir -p "$K"; chmod 700 "$K"
 ssh "${PEER_HOST:?set PEER_HOST}" 'bash ~/rd-mcp-e2e/env.sh secret' > "$K/secret"
 test "$(wc -l < "$K/secret")" -eq 4 && ! grep -qx '' "$K/secret"
-left="windows linux macos"
+left="$*"
 for i in $(seq 1080); do
   for os in $left; do
     rm -rf "$K/$os"

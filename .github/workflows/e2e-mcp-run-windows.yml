@@ -1,0 +1,18 @@
+name: e2e MCP stdio run windows
+
+on:
+  push:
+    branches: [e2e/mcp-stdio]
+    paths: [e2e/mcp/RUN-windows]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows:
+    uses: ./.github/workflows/e2e-mcp-run.yml
+    with:
+      os: windows
+      runner: windows-2022
+      artifact: rustdesk-windows-x86_64
