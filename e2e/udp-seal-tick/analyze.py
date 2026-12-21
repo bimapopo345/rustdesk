@@ -32,6 +32,7 @@ def datagrams(path, port=21116):
     magic = struct.unpack('<I', g[:4])[0]
     endian, nano = ('<', magic == 0xa1b23c4d) if magic in (0xa1b2c3d4, 0xa1b23c4d) else ('>', False)
     link = struct.unpack(endian + 'I', g[20:24])[0]
+    last = None
     while True:
         h = f.read(16)
         if len(h) < 16:
@@ -50,7 +51,14 @@ def datagrams(path, port=21116):
         if port not in (sport, dport):
             continue
         src, dst = '.'.join(map(str, ip[12:16])), '.'.join(map(str, ip[16:20]))
-        yield sec + frac / (1e9 if nano else 1e6), '%s:%d' % (src, sport), '%s:%d' % (dst, dport), ip[ihl + 8:]
+        t = sec + frac / (1e9 if nano else 1e6)
+        # The "any" device shows a datagram once for each interface it crosses.
+        if link in (113, 276):
+            same = last is not None and last[1:] == (dport == port, ip[ihl + 8:]) and t - last[0] < 0.02
+            last = (t, dport == port, ip[ihl + 8:])
+            if same:
+                continue
+        yield t, '%s:%d' % (src, sport), '%s:%d' % (dst, dport), ip[ihl + 8:]
 
 
 def report(path, ids=(), port=21116, anon=False, verbose=False, out=print):
