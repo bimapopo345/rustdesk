@@ -1,1 +1,1 @@
-build a9d361453 (mcp-p0) for the MCP stdio e2e
+build 47dd0052e (mcp-p0 38a7f66e9) for the MCP stdio e2e
