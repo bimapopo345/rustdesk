@@ -8,6 +8,7 @@ permissions:
   actions: read
 jobs:
   linux:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -61,6 +62,13 @@ jobs:
           run-id: 50749322568
           name: bridge-artifact
           path: ./
+      - name: Ensure unzip is available for Flutter
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --yes --no-progress
+            echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+          fi
       - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
         with:
           flutter-version: '3.24.5'
