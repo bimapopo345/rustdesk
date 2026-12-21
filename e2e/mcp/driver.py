@@ -184,6 +184,11 @@ class Gui:
                 run(["taskkill", "/PID", str(pid), "/T", "/F"])
             else:
                 run(["kill", "-9", str(pid)])
+        if self.proc:
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                pass
         time.sleep(3)
         return not self.pids()
 
@@ -284,7 +289,8 @@ def ipc_checks(mcp_pid):
     probe = ("import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]);print('CONNECTED')\n"
              "except Exception as e:\n print(type(e).__name__)\n")
     code, out = run(["sudo", "-n", "-u", "nobody", "python3", "-c", probe, path])
-    step("another user cannot connect", "CONNECTED" not in out and out.strip() != "", out.strip())
+    step("another user cannot connect", out.strip() in ("PermissionError", "ConnectionRefusedError",
+                                                          "FileNotFoundError"), out.strip())
     if MAC:
         code, out = run(["lsappinfo", "list"])
         step("--mcp is not registered with Launch Services", f"pid = {mcp_pid} " not in out,
@@ -352,7 +358,7 @@ def scenario(args, ip, key, peer, pwhash):
         for _ in range(8):
             res = (r or {}).get("result", {})
             value = res.get("structuredContent") or {}
-            if res and not res.get("isError") and value.get("state") == "opening":
+            if res and not res.get("isError") and value.get("state") in ("opening", "connecting"):
                 ok, value, r = mcp.tool("connect", {"peer_id": peer}, 60)
                 log(f"connect again: {json.dumps(value)[:300]}")
                 continue
@@ -369,7 +375,7 @@ def scenario(args, ip, key, peer, pwhash):
 
     def ready():
         ok, v, _ = mcp.tool("get_session", {"session_id": sid}, 30)
-        return (ok and v.get("state") == "ready" and v.get("mode") == "agent", json.dumps(v)[:300])
+        return (ok and v.get("ready") is True and v.get("mode") == "agent", json.dumps(v)[:300])
 
     ok, detail = poll(ready, 120, 3)
     step("session ready under agent control (saved password, verified)", ok, detail)
@@ -395,7 +401,7 @@ def scenario(args, ip, key, peer, pwhash):
     text = f"mcp e2e {OS} {os.environ.get('GITHUB_RUN_ID', 'local')}"
     ok, v, _ = mcp.tool("type_text", {"session_id": sid, "text": text})
     step("type_text", ok, f"{text!r}: {json.dumps(v)[:200]}")
-    ok, v, _ = mcp.tool("press_key", {"session_id": sid, "key": "enter"})
+    ok, v, _ = mcp.tool("press_key", {"session_id": sid, "key": "VK_RETURN"})
     step("press_key enter", ok, json.dumps(v)[:200])
     time.sleep(2)
     ok, detail = shot("2-typed")
@@ -406,9 +412,14 @@ def scenario(args, ip, key, peer, pwhash):
     ok, v, _ = mcp.tool("type_text", {"session_id": sid, "text": "must not arrive"})
     step("input refused after release", not ok, str(v)[:200])
     ok, v, _ = mcp.tool("list_sessions", {})
-    step("released session is no longer listed", ok and v == {"sessions": []}, json.dumps(v)[:200])
+    step("released session is listed in human mode",
+         ok and [(s.get("session_id"), s.get("mode")) for s in v.get("sessions", [])] == [(sid, "human")],
+         json.dumps(v)[:300])
     ok, v, _ = mcp.tool("disconnect", {"session_id": sid})
     step("disconnect", ok, json.dumps(v)[:200])
+    time.sleep(3)
+    ok, v, _ = mcp.tool("list_sessions", {})
+    step("list_sessions is empty after disconnect", ok and v == {"sessions": []}, json.dumps(v)[:200])
 
     # RustDesk restarts while the MCP client keeps running.
     step("stop GUI", gui.stop(), "")
