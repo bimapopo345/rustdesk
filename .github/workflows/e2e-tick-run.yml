@@ -1,0 +1,144 @@
+# Throwaway: UDP seal probe e2e. This branch's Windows and macOS builds register with temporary
+# rendezvous servers (rustdesk-server 1.1.16, then the PR's hbbs under the same key) and hold
+# sessions with Linux peers.
+# The servers' address, keys and the password arrive encrypted (e2e/udp-seal-tick/secret.sh).
+name: UDP seal tick e2e
+
+on:
+  push:
+    branches: [e2e/udp-seal-tick]
+    paths: [e2e/udp-seal-tick/RUN]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: e2e/udp-seal-tick
+
+      - name: Build run
+        id: run
+        shell: bash
+        run: echo "build=$(head -1 e2e/udp-seal-tick/RUN)" >> "$GITHUB_OUTPUT"
+
+      - name: Key for the secret
+        shell: bash
+        run: bash e2e/udp-seal-tick/secret.sh keygen "$(cygpath -u "$RUNNER_TEMP")/s"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-win
+          path: ${{ runner.temp }}/s/pub.pem
+          retention-days: 1
+
+      - name: Wait for the build
+        shell: bash
+        run: |
+          B=${{ steps.run.outputs.build }}
+          for _ in $(seq 720); do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$B/artifacts?name=rustdesk-windows-x86_64" --jq .total_count 2>/dev/null || echo 0)
+            [ "$n" -gt 0 ] && exit 0
+            sleep 10
+          done
+          echo "no Windows build in run $B"
+          exit 1
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rustdesk-windows-x86_64
+          path: ${{ runner.temp }}/build
+          run-id: ${{ steps.run.outputs.build }}
+          github-token: ${{ github.token }}
+
+      - name: Wait for the secret
+        shell: bash
+        run: |
+          S="$(cygpath -u "$RUNNER_TEMP")/s"
+          bash e2e/udp-seal-tick/secret.sh wait "$S" win
+          while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done < "$S/secret.txt"
+
+      - name: Run
+        shell: pwsh
+        run: |
+          "image $env:ImageOS $env:ImageVersion; $((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
+          "build: $((Get-FileHash "$env:RUNNER_TEMP\build\librustdesk.dll" -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash)"
+          # The raw-socket capture must see what arrives as well as what leaves.
+          netsh advfirewall set allprofiles state off | Out-Null
+          python e2e\udp-seal-tick\runner.py "$env:RUNNER_TEMP\s\secret.txt" "$env:RUNNER_TEMP\build\rustdesk.exe" "$env:RUNNER_TEMP\out"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: results-win
+          path: ${{ runner.temp }}/out
+          retention-days: 3
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: e2e/udp-seal-tick
+
+      - name: Build run
+        id: run
+        run: echo "build=$(head -1 e2e/udp-seal-tick/RUN)" >> "$GITHUB_OUTPUT"
+
+      - name: Key for the secret
+        run: bash e2e/udp-seal-tick/secret.sh keygen "$RUNNER_TEMP/s"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-mac
+          path: ${{ runner.temp }}/s/pub.pem
+          retention-days: 1
+
+      - name: Wait for the build
+        run: |
+          B=${{ steps.run.outputs.build }}
+          for _ in $(seq 1500); do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$B/artifacts?name=rustdesk-macos-aarch64" --jq .total_count 2>/dev/null || echo 0)
+            [ "$n" -gt 0 ] && exit 0
+            sleep 10
+          done
+          echo "no macOS build in run $B"
+          exit 1
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rustdesk-macos-aarch64
+          path: ${{ runner.temp }}/build
+          run-id: ${{ steps.run.outputs.build }}
+          github-token: ${{ github.token }}
+
+      - name: Wait for the secret
+        run: |
+          bash e2e/udp-seal-tick/secret.sh wait "$RUNNER_TEMP/s" mac
+          while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done < "$RUNNER_TEMP/s/secret.txt"
+
+      - name: Run
+        run: |
+          echo "macOS $(sw_vers -productVersion) $(uname -m), image $ImageOS $ImageVersion"
+          ditto -x -k "$RUNNER_TEMP/build/RustDesk.app.zip" "$RUNNER_TEMP/app"
+          B="$RUNNER_TEMP/app/RustDesk.app/Contents/MacOS/RustDesk"
+          echo "build: $(shasum -a 256 "$RUNNER_TEMP/app/RustDesk.app/Contents/Frameworks/liblibrustdesk.dylib" 2>/dev/null | cut -d' ' -f1)"
+          python3 e2e/udp-seal-tick/runner.py "$RUNNER_TEMP/s/secret.txt" "$B" "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: results-mac
+          path: ${{ runner.temp }}/out
+          retention-days: 3

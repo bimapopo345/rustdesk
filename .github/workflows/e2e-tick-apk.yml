@@ -1,0 +1,91 @@
+# Throwaway: an Android x86_64 APK of this branch for the UDP seal probe e2e, from the library the
+# CI run named in e2e/udp-seal-tick/APK built.
+name: UDP seal tick e2e apk
+
+on:
+  push:
+    branches: [e2e/udp-seal-tick]
+    paths: [e2e/udp-seal-tick/APK]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  ANDROID_FLUTTER_VERSION: "3.24.5"
+  NDK_VERSION: "r28c"
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          # Gradle runs `cargo metadata` to find rustls-platform-verifier's maven repo.
+          submodules: recursive
+      - name: The CI run with the bridge files and libraries
+        id: ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          R=$(head -1 e2e/udp-seal-tick/APK)
+          echo "run=$R" >> "$GITHUB_OUTPUT"
+          for _ in $(seq 540); do
+            n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$R/artifacts?name=librustdesk.so.x86_64-linux-android" --jq .total_count 2>/dev/null || echo 0)
+            [ "$n" -gt 0 ] && exit 0
+            sleep 10
+          done
+          echo "no librustdesk.so.x86_64-linux-android in run $R"
+          exit 1
+      - name: Restore bridge files and the Rust library
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIB_RUN: ${{ steps.ci.outputs.run }}
+        run: |
+          gh run download "$LIB_RUN" -R "$GITHUB_REPOSITORY" -n bridge-artifact -D .
+          gh run download "$LIB_RUN" -R "$GITHUB_REPOSITORY" -n librustdesk.so.x86_64-linux-android -D lib
+          find lib -type f | head; sha256sum $(find lib -name '*.so' | head -1)
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+      - name: Install Java 17
+        run: sudo apt-get update && sudo apt-get install -y openjdk-17-jdk-headless
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+      - name: Patch flutter
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+      - name: Build APK
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
+          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          mkdir -p ./flutter/android/app/src/main/jniLibs/x86_64
+          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/x86_64/
+          cp $(find lib -name '*.so' | head -1) ./flutter/android/app/src/main/jniLibs/x86_64/librustdesk.so
+          cd flutter
+          flutter build apk --release --target-platform android-x64 --split-per-abi
+          mkdir -p ../apk && mv build/app/outputs/flutter-apk/app-x86_64-release.apk ../apk/rustdesk.apk
+          sha256sum ../apk/rustdesk.apk
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustdesk-android-x86_64
+          path: apk
+          retention-days: 3
