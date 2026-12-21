@@ -29,7 +29,7 @@ id)
   podman exec rdmcp-peer rustdesk --get-id 2>/dev/null | tail -1 | tr -d '\r\n ' ;;
 secret)
   # ip, key, peer id, the saved-password hash sha256(password + salt)
-  printf '%s\n%s\n%s\n%s\n' "$IP" "$(cat run/srv/id_ed25519.pub)" "$($0 id)" \
+  printf '%s\n%s\n%s\n%s\n' "$IP" "$(cat run/srv/id_ed25519.pub)" "$(bash $D/env.sh id)" \
     "$(printf '%s%s' "$(cat run/pw)" "$(cat run/salt)" | sha256sum | cut -d' ' -f1)" ;;
 down)
   podman rm -f -t 0 rdmcp-peer > /dev/null 2>&1 || true

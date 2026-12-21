@@ -59,9 +59,11 @@ def write_config(ip, key, peer, pwhash):
                 "enable-lan-discovery = 'N'\n")
     with open(os.path.join(d, "RustDesk_local.toml"), "w") as f:
         f.write("[options]\nallow-mcp-server = 'Y'\n")
-    # The peer's saved password, as "remember password" stores it: sha256(password + salt).
+    # The peer's saved password, as "remember password" stores it: sha256(password + salt). The
+    # main window deletes a peer file without a platform, as never connected.
     with open(os.path.join(d, "peers", f"{peer}.toml"), "w") as f:
-        f.write("password = [" + ", ".join(str(b) for b in bytes.fromhex(pwhash)) + "]\n")
+        f.write("password = [" + ", ".join(str(b) for b in bytes.fromhex(pwhash)) + "]\n\n"
+                "[info]\nusername = 'ubuntu'\nhostname = 'peer'\nplatform = 'Linux'\n")
 
 
 # ---------------------------------------------------------------- the MCP client
@@ -308,6 +310,36 @@ def poll(fn, timeout, every=2):
     return last
 
 
+def approve_connect(mcp, gui, peer, tag):
+    """connect, answering the approval dialog in the RustDesk window with the keyboard."""
+    session = None
+    for attempt, keys in enumerate([["tab", "tab", "return"], ["tab", "tab", "space"],
+                                    ["shift+tab", "return"]]):
+        rid = mcp.send("tools/call", {"name": "connect", "arguments": {"peer_id": peer}})
+        time.sleep(5)
+        desktop_shot(f"{tag}-approval-{attempt}")
+        how = press(keys, gui)
+        time.sleep(1)
+        desktop_shot(f"{tag}-after-keys-{attempt}")
+        r = mcp.wait(rid, 60)
+        log(f"connect attempt {attempt} keys {keys} ({how}): {json.dumps(r)[:300]}")
+        for _ in range(8):
+            res = (r or {}).get("result", {})
+            value = res.get("structuredContent") or {}
+            if res and not res.get("isError") and value.get("state") in ("opening", "connecting"):
+                ok, value, r = mcp.tool("connect", {"peer_id": peer}, 60)
+                log(f"connect again: {json.dumps(value)[:300]}")
+                continue
+            break
+        res = (r or {}).get("result", {})
+        if res and not res.get("isError") and (res.get("structuredContent") or {}).get("session_id"):
+            session = res["structuredContent"]
+            step(f"user approval through the GUI dialog ({tag})", True, f"keys {keys}")
+            break
+        step(f"approval attempt {attempt}", False, json.dumps(r)[:300])
+    return session
+
+
 def scenario(args, ip, key, peer, pwhash):
     write_config(ip, key, peer, pwhash)
     gui = Gui(args.app)
@@ -344,31 +376,7 @@ def scenario(args, ip, key, peer, pwhash):
     step("list_sessions is empty before connect", ok and v == {"sessions": []}, json.dumps(v)[:200])
     ipc_checks(mcp.p.pid)
 
-    session = None
-    for attempt, keys in enumerate([["tab", "tab", "return"], ["tab", "tab", "space"],
-                                    ["shift+tab", "return"]]):
-        rid = mcp.send("tools/call", {"name": "connect", "arguments": {"peer_id": peer}})
-        time.sleep(5)
-        desktop_shot(f"2-approval-{attempt}")
-        how = press(keys, gui)
-        time.sleep(1)
-        desktop_shot(f"3-after-keys-{attempt}")
-        r = mcp.wait(rid, 60)
-        log(f"connect attempt {attempt} keys {keys} ({how}): {json.dumps(r)[:300]}")
-        for _ in range(8):
-            res = (r or {}).get("result", {})
-            value = res.get("structuredContent") or {}
-            if res and not res.get("isError") and value.get("state") in ("opening", "connecting"):
-                ok, value, r = mcp.tool("connect", {"peer_id": peer}, 60)
-                log(f"connect again: {json.dumps(value)[:300]}")
-                continue
-            break
-        res = (r or {}).get("result", {})
-        if res and not res.get("isError") and (res.get("structuredContent") or {}).get("session_id"):
-            session = res["structuredContent"]
-            step("user approval through the GUI dialog", True, f"keys {keys}")
-            break
-        step(f"approval attempt {attempt}", False, json.dumps(r)[:300])
+    session = approve_connect(mcp, gui, peer, "1")
     if not session:
         return mcp, gui
     sid = session["session_id"]
@@ -416,10 +424,7 @@ def scenario(args, ip, key, peer, pwhash):
          ok and [(s.get("session_id"), s.get("mode")) for s in v.get("sessions", [])] == [(sid, "human")],
          json.dumps(v)[:300])
     ok, v, _ = mcp.tool("disconnect", {"session_id": sid})
-    step("disconnect", ok, json.dumps(v)[:200])
-    time.sleep(3)
-    ok, v, _ = mcp.tool("list_sessions", {})
-    step("list_sessions is empty after disconnect", ok and v == {"sessions": []}, json.dumps(v)[:200])
+    step("disconnect refused after release (needs agent control)", not ok, str(v)[:200])
 
     # RustDesk restarts while the MCP client keeps running.
     step("stop GUI", gui.stop(), "")
@@ -431,6 +436,16 @@ def scenario(args, ip, key, peer, pwhash):
     ok, detail = poll(ping, 180, 3)
     step("--mcp connects again after the restart", ok, detail)
     desktop_shot("5-restarted")
+    session = approve_connect(mcp, gui, peer, "2")
+    if session:
+        sid = session["session_id"]
+        ok, detail = poll(ready, 120, 3)
+        step("second session ready after the restart", ok, detail)
+        ok, v, _ = mcp.tool("disconnect", {"session_id": sid})
+        step("disconnect", ok, json.dumps(v)[:200])
+        time.sleep(3)
+        ok, v, _ = mcp.tool("list_sessions", {})
+        step("list_sessions is empty after disconnect", ok and v == {"sessions": []}, json.dumps(v)[:200])
     if MAC:
         step("GUI process after open -a", bool(gui.pids()), str(gui.pids()))
     return mcp, gui
