@@ -10,7 +10,7 @@ permissions:
 env:
   RUN_WIN: "true"
   RUN_LINUX: "false"
-  PR_SHA: fac3167f07d1daf479d0411c3ef143315e4599b8
+  PR_SHA: 7d7d875d0a31e0adb2698528586cd5b469f6c836
   # Full Flutter CI of master e71a2b0b3, the PR's base; the PR does not touch src/flutter_ffi.rs.
   BRIDGE_RUN: "50749322568"
   # Full Flutter CI of the PR head, for its deb.
@@ -100,6 +100,19 @@ jobs:
           VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
         shell: bash
         run: $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+      - name: Report version 1.5.6 (uploads skip unreadable files only for 1.5.6+ hosts)
+        if: steps.on.outputs.run == 'true'
+        shell: bash
+        run: |
+          sed -i '0,/^version = "1.5.5"/s//version = "1.5.6"/' Cargo.toml
+          python3 - <<'PY'
+          import re
+          s = open('Cargo.lock').read()
+          s, n = re.subn(r'(name = "rustdesk"\nversion = )"1\.5\.5"', r'\1"1.5.6"', s)
+          assert n == 1, n
+          open('Cargo.lock', 'w').write(s)
+          PY
+          grep -m1 '^version' Cargo.toml
       - name: Build rustdesk (release features as in flutter-build.yml)
         if: steps.on.outputs.run == 'true'
         run: |
