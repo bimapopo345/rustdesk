@@ -405,7 +405,9 @@ pub mod service {
 
     /// Opens something that udev may still be setting up, retrying only while the
     /// error is `EACCES`. Any other error, or the last attempt, is returned as is.
-    pub(crate) fn open_retrying_permission_denied<T>(
+    ///
+    /// Callers run on async tasks, so the wait never blocks the service thread.
+    pub(crate) async fn open_retrying_permission_denied<T>(
         retries: u32,
         interval: std::time::Duration,
         mut open: impl FnMut() -> std::io::Result<T>,
@@ -416,12 +418,12 @@ pub mod service {
                 Err(err)
                     if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < retries =>
                 {
-                    std::thread::sleep(interval);
+                    tokio::time::sleep(interval).await;
                 }
                 Err(err) => return Err(err),
             }
         }
-        unreachable!()
+        open()
     }
 
     lazy_static::lazy_static! {
@@ -760,7 +762,7 @@ pub mod service {
         }
     }
 
-    fn create_uinput_keyboard() -> ResultType<VirtualDevice> {
+    async fn create_uinput_keyboard() -> ResultType<VirtualDevice> {
         // TODO: ensure keys here
         let mut keys = AttributeSet::<evdev::Key>::new();
         for i in evdev::Key::KEY_ESC.code()..(evdev::Key::BTN_TRIGGER_HAPPY40.code() + 1) {
@@ -787,7 +789,8 @@ pub mod service {
                     .with_miscs(&miscs)?
                     .build()
             },
-        )?;
+        )
+        .await?;
         Ok(keyboard)
     }
 
@@ -1046,7 +1049,7 @@ pub mod service {
     fn spawn_keyboard_handler(stream: Connection) {
         log::debug!("spawn_keyboard_handler: new keyboard handler connection");
         stream.spawn(|mut stream| async move {
-            let mut keyboard = match create_uinput_keyboard() {
+            let mut keyboard = match create_uinput_keyboard().await {
                 Ok(keyboard) => {
                     log::debug!("UInput keyboard device created successfully");
                     keyboard
@@ -1097,7 +1100,7 @@ pub mod service {
                 rng_y.0,
                 rng_y.1
             );
-            let mut mouse = match mouce::UInputMouseManager::new(rng_x, rng_y) {
+            let mut mouse = match mouce::UInputMouseManager::new(rng_x, rng_y).await {
                 Ok(mouse) => mouse,
                 Err(e) => {
                     log::error!("Failed to create mouse, {}", e);
@@ -1127,7 +1130,7 @@ pub mod service {
                                                 rng_y.0,
                                                 rng_y.1
                                             );
-                                            match mouce::UInputMouseManager::new(rng_x, rng_y) {
+                                            match mouce::UInputMouseManager::new(rng_x, rng_y).await {
                                                 Ok(m) => {
                                                     mouse = m;
                                                     // Ack: device adopted the new range.
@@ -1357,7 +1360,6 @@ pub mod service {
 // https://github.com/emrebicer/mouce
 mod mouce {
     use crate::server::uinput::service::open_retrying_permission_denied;
-    use std::thread;
     use std::{
         fs::File,
         io::{Error, ErrorKind, Result},
@@ -1377,13 +1379,14 @@ mod mouce {
     const OPEN_RETRIES: u32 = 20;
     const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-    fn open_uinput_with_retry() -> Result<File> {
+    async fn open_uinput_with_retry() -> Result<File> {
         open_retrying_permission_denied(OPEN_RETRIES, OPEN_RETRY_INTERVAL, || {
             File::options()
                 .write(true)
                 .custom_flags(O_NONBLOCK)
                 .open("/dev/uinput")
         })
+        .await
     }
 
     /// ioctl and uinput definitions
@@ -1501,9 +1504,9 @@ mod mouce {
     }
 
     impl UInputMouseManager {
-        pub fn new(rng_x: (i32, i32), rng_y: (i32, i32)) -> Result<Self> {
+        pub async fn new(rng_x: (i32, i32), rng_y: (i32, i32)) -> Result<Self> {
             let manager = UInputMouseManager {
-                uinput_file: open_uinput_with_retry()?,
+                uinput_file: open_uinput_with_retry().await?,
             };
             let fd = manager.uinput_file.as_raw_fd();
             unsafe {
@@ -1588,7 +1591,7 @@ mod mouce {
             // device. We are inserting a pause here so that userspace has time
             // to detect, initialize the new device, and can start listening to
             // the event, otherwise it will not notice the event we are about to send.
-            thread::sleep(Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(300)).await;
 
             Ok(manager)
         }
@@ -1756,8 +1759,8 @@ mod mouce {
             }
         }
 
-        #[test]
-        fn a_permission_denied_open_is_retried() {
+        #[tokio::test]
+        async fn a_permission_denied_open_is_retried() {
             let mut attempts = 0;
             let result = open_retrying_permission_denied(3, Duration::ZERO, || {
                 attempts += 1;
@@ -1766,20 +1769,34 @@ mod mouce {
                 } else {
                     Ok("opened")
                 }
-            });
+            })
+            .await;
             assert_eq!(result.unwrap(), "opened");
             assert_eq!(attempts, 3);
         }
 
-        #[test]
-        fn any_other_open_error_is_returned_at_once() {
+        #[tokio::test]
+        async fn any_other_open_error_is_returned_at_once() {
             let mut attempts = 0;
             let result = open_retrying_permission_denied(3, Duration::ZERO, || {
                 attempts += 1;
                 Err::<(), _>(Error::from(ErrorKind::NotFound))
-            });
+            })
+            .await;
             assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
             assert_eq!(attempts, 1);
+        }
+
+        #[tokio::test]
+        async fn a_permission_denied_open_returns_the_last_error() {
+            let mut attempts = 0;
+            let result = open_retrying_permission_denied(3, Duration::ZERO, || {
+                attempts += 1;
+                Err::<(), _>(Error::from(ErrorKind::PermissionDenied))
+            })
+            .await;
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert_eq!(attempts, 3);
         }
     }
 }
